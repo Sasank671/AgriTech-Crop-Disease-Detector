@@ -32,6 +32,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, FileResponse
 from fastapi.security import OAuth2PasswordBearer
 from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, EmailStr, model_validator, field_validator
 
 from sqlalchemy import (
@@ -270,7 +271,10 @@ async def lifespan(app: FastAPI):
     if not MODEL_PATH.exists():
         logger.warning(f"Model not found at {MODEL_PATH}. Run train.py first.")
     else:
-        state.ort_session = ort.InferenceSession(str(MODEL_PATH), providers=["CPUExecutionProvider"])
+        opts = ort.SessionOptions()
+        # Match ORT's thread pool to the pod's CPU limit (0 = ORT default: all cores).
+        opts.intra_op_num_threads = int(os.getenv("ORT_THREADS", "0"))
+        state.ort_session = ort.InferenceSession(str(MODEL_PATH), sess_options=opts, providers=["CPUExecutionProvider"])
         state.model_sha = model_fingerprint()
 
     if CLASS_NAMES_PATH.exists():
@@ -502,14 +506,16 @@ async def predict(
     if not image_bytes:
         reject("empty_file", "Empty file uploaded.")
 
+    # Decode + inference are CPU-bound: run them in a worker thread so the event
+    # loop keeps answering other requests and the k8s /ready + /health probes.
     try:
-        input_tensor = preprocess_image(image_bytes)
+        input_tensor = await run_in_threadpool(preprocess_image, image_bytes)
     except Exception as e:
         reject("unreadable_image", f"Could not process image: {e}")
 
     input_name = state.ort_session.get_inputs()[0].name
     t0 = time.time()
-    outputs = state.ort_session.run(None, {input_name: input_tensor})
+    outputs = await run_in_threadpool(state.ort_session.run, None, {input_name: input_tensor})
     inference_ms = (time.time() - t0) * 1000
 
     logits = outputs[0][0]
