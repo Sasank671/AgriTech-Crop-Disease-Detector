@@ -1,0 +1,23 @@
+# KrishiAI deployment playbook — called by Jenkins after the image is pushed:
+#   ansible-playbook deploy.yml -e image_tag=<build> --vault-password-file <file>
+# Each role is independent and tagged, e.g. `--tags app` redeploys only the app.
+- name: Deploy KrishiAI with ELK logging on Kubernetes
+  hosts: k8s_controller
+  gather_facts: false
+  module_defaults:
+    group/kubernetes.core.k8s:
+      context: "{{ k8s_context }}"
+
+  roles:
+    - role: cluster        # minikube profile + metrics-server (for the HPA)
+      tags: [cluster]
+    - role: elk            # Elasticsearch, Logstash, Kibana + index template + dashboard
+      tags: [elk]
+    - role: k8s_base       # namespace, ConfigMap, Secret built from Ansible Vault
+      tags: [base, app]
+    - role: postgres       # StatefulSet with a persistent volume
+      tags: [db]
+    - role: filebeat       # DaemonSet shipping pod logs to Logstash
+      tags: [logging]
+    - role: krishiai_app   # Deployment (rolling update), Service, HPA, PDB, smoke test, auto-rollback
+      tags: [app]

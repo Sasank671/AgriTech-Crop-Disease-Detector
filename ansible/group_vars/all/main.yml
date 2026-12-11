@@ -1,0 +1,33 @@
+# ── cluster ───────────────────────────────────────────────────
+minikube_profile: krishiai
+k8s_context: "{{ minikube_profile }}"
+minikube_memory: 2600          # MB; ELK runs beside it in Docker
+minikube_cpus: 2
+app_node_port: 30080           # published on the host → http://localhost:30080
+
+# ── application ───────────────────────────────────────────────
+k8s_namespace: krishiai
+image_repo: sasank2305/krishiai
+image_tag: latest              # Jenkins passes -e image_tag=<BUILD_NUMBER>
+app_version: "{{ image_tag }}"
+image_pull_policy: IfNotPresent
+load_local_image: false        # true → `minikube image load` instead of pulling from Docker Hub
+app_url: "http://127.0.0.1:{{ app_node_port }}"
+rollout_timeout: 240s          # a build that is not ready by then is rolled back
+
+hpa_min_replicas: 2
+hpa_max_replicas: 4
+hpa_cpu_target: 60             # % of the CPU request
+
+# ── secrets: real values live in vault.yml (ansible-vault encrypted) ──
+db_name: krishiai
+db_user: krishiai
+db_password: "{{ vault_db_password }}"
+jwt_secret: "{{ vault_jwt_secret }}"
+
+# ── logging (ELK) ─────────────────────────────────────────────
+elk_dir: "{{ playbook_dir }}/../elk"
+elk_version: 8.19.5
+elasticsearch_url: http://127.0.0.1:9200
+kibana_url: http://127.0.0.1:5601
+logstash_host: host.minikube.internal   # the Mac host, as seen from inside minikube

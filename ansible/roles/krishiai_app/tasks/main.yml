@@ -1,0 +1,69 @@
+- name: Load the locally built image into minikube (offline / dev mode)
+  ansible.builtin.command: minikube -p {{ minikube_profile }} image load {{ image_repo }}:{{ image_tag }}
+  when: load_local_image | bool
+  changed_when: true
+
+- name: Look up the Deployment currently serving traffic
+  kubernetes.core.k8s_info:
+    kind: Deployment
+    name: krishiai
+    namespace: "{{ k8s_namespace }}"
+  register: current
+
+- name: Service (NodePort), HorizontalPodAutoscaler and PodDisruptionBudget
+  kubernetes.core.k8s:
+    template: "{{ item }}"
+  loop:
+    - service.yaml.j2
+    - hpa.yaml.j2
+    - pdb.yaml.j2
+
+- name: Rolling update with automatic rollback
+  block:
+    - name: Apply the Deployment (new pods must pass /ready before old ones stop)
+      kubernetes.core.k8s:
+        template: deployment.yaml.j2
+      vars:
+        first_deploy: "{{ current.resources | length == 0 }}"
+
+    - name: Wait for the rollout to finish
+      ansible.builtin.command: >
+        kubectl --context {{ k8s_context }} -n {{ k8s_namespace }}
+        rollout status deployment/krishiai --timeout={{ rollout_timeout }}
+      changed_when: false
+
+    - name: Smoke test through the Service — new build must be serving
+      ansible.builtin.uri:
+        url: "{{ app_url }}/version"
+        return_content: true
+      register: smoke
+      until: smoke.status == 200 and (smoke.json.app_version | string) == (app_version | string)
+      retries: 20
+      delay: 3
+
+    - name: Smoke test — frontend and readiness
+      ansible.builtin.uri:
+        url: "{{ app_url }}{{ item }}"
+      loop: ["/", "/ready"]
+
+  rescue:
+    - name: Deployment failed — roll back to the previous ReplicaSet
+      ansible.builtin.command: >
+        kubectl --context {{ k8s_context }} -n {{ k8s_namespace }}
+        rollout undo deployment/krishiai
+      when: current.resources | length > 0
+
+    - name: Wait for the rollback
+      ansible.builtin.command: >
+        kubectl --context {{ k8s_context }} -n {{ k8s_namespace }}
+        rollout status deployment/krishiai --timeout=180s
+      when: current.resources | length > 0
+      changed_when: false
+
+    - name: Fail the pipeline
+      ansible.builtin.fail:
+        msg: "Build {{ app_version }} failed its health checks and was rolled back; the previous version is still serving."
+
+- name: Deployed
+  ansible.builtin.debug:
+    msg: "KrishiAI build {{ smoke.json.app_version }} is live at {{ app_url }} (served by {{ smoke.json.pod }})"

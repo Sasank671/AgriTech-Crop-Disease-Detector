@@ -2,14 +2,16 @@
 AgriTech Crop Disease Detector - FastAPI Backend
 POST /predict       → upload leaf image → disease + treatment (JWT required)
 GET  /history       → user's past scans  (JWT required)
-GET  /health        → health check
+GET  /health        → liveness check
+GET  /ready         → readiness check (model loaded + DB reachable)
+GET  /version       → build / model info (shown in the UI footer)
 GET  /classes       → list all 38 disease classes
 POST /register      → create account
 POST /login         → sign in
 POST /language      → set language preference (JWT required)
 """
 
-import json, os, time, logging
+import json, os, time, logging, hashlib
 from pathlib import Path
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
@@ -25,7 +27,7 @@ import io
 from dotenv import load_dotenv
 load_dotenv()
 
-from fastapi import FastAPI, File, UploadFile, HTTPException, Depends
+from fastapi import FastAPI, File, UploadFile, HTTPException, Depends, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, FileResponse
 from fastapi.security import OAuth2PasswordBearer
@@ -34,22 +36,30 @@ from pydantic import BaseModel, EmailStr, model_validator, field_validator
 
 from sqlalchemy import (
     create_engine, Column, Integer, String, Boolean, Float,
-    DateTime, Text, ForeignKey, JSON
+    DateTime, Text, ForeignKey, JSON, text
 )
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import declarative_base, sessionmaker, Session, relationship
+
+from app_logging import setup_logging, APP_VERSION, POD_NAME
 
 # ─────────────────────────────────────────────
 # LOGGING
 # ─────────────────────────────────────────────
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
+setup_logging()
+logger = logging.getLogger("krishiai")
 
 # ─────────────────────────────────────────────
 # CONFIG
 # ─────────────────────────────────────────────
 MODEL_PATH       = Path("output/model.onnx")
 CLASS_NAMES_PATH = Path("output/class_names.json")
+METRICS_PATH     = Path("output/metrics.json")
 TREATMENTS_PATH  = Path("treatments.json")
+
+# Predictions below this confidence are flagged in the logs; a rising share of
+# them in Kibana is an early sign of data drift (new crops, bad photos).
+LOW_CONFIDENCE_THRESHOLD = float(os.getenv("LOW_CONFIDENCE_THRESHOLD", "0.60"))
 
 IMAGE_SIZE    = 300
 IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
@@ -61,7 +71,9 @@ DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://localhost/krishiai")
 # ─────────────────────────────────────────────
 # DATABASE
 # ─────────────────────────────────────────────
-engine = create_engine(DATABASE_URL, pool_pre_ping=True)
+# SQLite (used by the test suite) needs this to be shared across threads.
+_connect_args = {"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {}
+engine = create_engine(DATABASE_URL, pool_pre_ping=True, connect_args=_connect_args)
 SessionLocal = sessionmaker(bind=engine, autocommit=False, autoflush=False)
 Base = declarative_base()
 
@@ -124,6 +136,23 @@ def get_severity(confidence: float) -> dict:
         return {"level": "Medium", "label": "🟡 Moderate",    "advice": "Treat within 3-5 days. Disease is progressing."}
     else:
         return {"level": "Low",    "label": "🟢 Early Stage", "advice": "Monitor closely. Treat as a precaution."}
+
+def split_class(name: str) -> tuple[str, str]:
+    """'Tomato___Late_blight' -> ('Tomato', 'Late blight')."""
+    crop, _, disease = name.partition("___")
+    return crop.replace("_", " ").strip(), disease.replace("_", " ").strip()
+
+def model_fingerprint() -> Optional[str]:
+    """Short sha256 of the served weights, so logs and /version say exactly which model answered."""
+    files = [p for p in (MODEL_PATH, MODEL_PATH.with_suffix(".onnx.data")) if p.exists()]
+    if not files:
+        return None
+    h = hashlib.sha256()
+    for p in files:
+        with open(p, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+    return h.hexdigest()[:12]
 
 # ─────────────────────────────────────────────
 # SCHEMAS
@@ -213,6 +242,8 @@ class AppState:
     ort_session: ort.InferenceSession = None
     class_names: list = []
     treatments: dict = {}
+    model_sha: Optional[str] = None
+    metrics: dict = {}
 
 state = AppState()
 
@@ -221,16 +252,26 @@ state = AppState()
 # ─────────────────────────────────────────────
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    logger.info("Creating database tables...")
-    Base.metadata.create_all(bind=engine)
-    logger.info("Database tables ready.")
+    # Retry so pods that start before Postgres is ready (or two replicas racing
+    # to create the same tables) recover instead of crash-looping.
+    for attempt in range(1, 16):
+        try:
+            Base.metadata.create_all(bind=engine)
+            break
+        except SQLAlchemyError as e:
+            logger.warning("database not ready, retrying",
+                           extra={"event": "db_retry", "attempt": attempt, "reason": str(e).splitlines()[0]})
+            time.sleep(2)
+    else:
+        raise RuntimeError("Database unavailable after 15 attempts")
+    logger.info("Database tables ready.", extra={"event": "db_ready"})
 
     logger.info("Loading ONNX model...")
     if not MODEL_PATH.exists():
         logger.warning(f"Model not found at {MODEL_PATH}. Run train.py first.")
     else:
         state.ort_session = ort.InferenceSession(str(MODEL_PATH), providers=["CPUExecutionProvider"])
-        logger.info("ONNX model loaded.")
+        state.model_sha = model_fingerprint()
 
     if CLASS_NAMES_PATH.exists():
         with open(CLASS_NAMES_PATH) as f:
@@ -241,6 +282,17 @@ async def lifespan(app: FastAPI):
         with open(TREATMENTS_PATH) as f:
             state.treatments = json.load(f)
         logger.info(f"Loaded {len(state.treatments)} treatment entries.")
+
+    if METRICS_PATH.exists():
+        with open(METRICS_PATH) as f:
+            m = json.load(f)
+        state.metrics = {k: m.get(k) for k in ("accuracy", "macro_f1", "num_classes")}
+
+    logger.info("model loaded", extra={
+        "event": "model_loaded",
+        "model": {"loaded": state.ort_session is not None, "sha": state.model_sha,
+                  "num_classes": len(state.class_names), **state.metrics},
+    })
 
     yield
     logger.info("Shutting down.")
@@ -267,6 +319,35 @@ app.mount("/static", StaticFiles(directory="krishiai"), name="static")
 @app.get("/")
 def serve_frontend():
     return FileResponse("krishiai/index.html")
+
+# ─────────────────────────────────────────────
+# REQUEST LOGGING (one JSON line per request → ELK)
+# ─────────────────────────────────────────────
+_QUIET_PATHS = ("/health", "/ready")   # k8s probes hit these every few seconds
+
+@app.middleware("http")
+async def access_log(request: Request, call_next):
+    t0 = time.perf_counter()
+    path = request.url.path
+    try:
+        response = await call_next(request)
+    except Exception:
+        logger.exception("unhandled error", extra={
+            "event": "http_error",
+            "http": {"method": request.method, "path": path, "status": 500},
+        })
+        raise
+    if path not in _QUIET_PATHS and not path.startswith("/static"):
+        logger.info(f"{request.method} {path} {response.status_code}", extra={
+            "event": "http_request",
+            "http": {
+                "method": request.method,
+                "path": path,
+                "status": response.status_code,
+                "duration_ms": round((time.perf_counter() - t0) * 1000, 2),
+            },
+        })
+    return response
 
 # ─────────────────────────────────────────────
 # JWT HELPERS
@@ -325,6 +406,27 @@ def softmax(x: np.ndarray) -> np.ndarray:
 def health():
     return {"status": "ok", "model_loaded": state.ort_session is not None, "num_classes": len(state.class_names)}
 
+@app.get("/ready")
+def ready(db: Session = Depends(get_db)):
+    """Kubernetes readiness probe: only route traffic here once the model is
+    loaded and the database answers. During a rolling update the new pod gets
+    no requests until this passes, which is what makes the update seamless."""
+    if state.ort_session is None:
+        raise HTTPException(status_code=503, detail="model not loaded")
+    try:
+        db.execute(text("SELECT 1"))
+    except SQLAlchemyError:
+        raise HTTPException(status_code=503, detail="database unreachable")
+    return {"status": "ready"}
+
+@app.get("/version")
+def version():
+    return {
+        "app_version": APP_VERSION,
+        "pod": POD_NAME,
+        "model": {"sha": state.model_sha, "num_classes": len(state.class_names), **state.metrics},
+    }
+
 @app.get("/classes")
 def get_classes():
     return {"num_classes": len(state.class_names), "classes": state.class_names}
@@ -345,6 +447,7 @@ async def register_user(user: RegisterSchema, db: Session = Depends(get_db)):
     )
     db.add(new_user)
     db.commit()
+    logger.info("user registered", extra={"event": "user_registered", "user_id": new_user.id})
 
     return {"access_token": create_token(user.username), "is_onboarded": False}
 
@@ -352,7 +455,9 @@ async def register_user(user: RegisterSchema, db: Session = Depends(get_db)):
 async def user_login(user: LoginSchema, db: Session = Depends(get_db)):
     db_user = db.query(User).filter(User.username == user.username).first()
     if not db_user or not verify_password(user.password, db_user.hashed_password):
+        logger.warning("login failed", extra={"event": "login_failed", "auth": {"username": user.username}})
         raise HTTPException(status_code=401, detail="Invalid credentials")
+    logger.info("login ok", extra={"event": "login_success", "user_id": db_user.id})
 
     return {
         "access_token": create_token(user.username),
@@ -372,6 +477,7 @@ async def user_language_pref(
     db_user.language    = language.language
     db_user.is_onboarded = True
     db.commit()
+    logger.info("language set", extra={"event": "language_set", "user_id": db_user.id, "language": language.language})
 
     return {"message": "Preferred language saved"}
 
@@ -385,17 +491,21 @@ async def predict(
     if state.ort_session is None:
         raise HTTPException(status_code=503, detail="Model not loaded. Run train.py first.")
 
-    if not file.content_type.startswith("image/"):
-        raise HTTPException(status_code=400, detail=f"Invalid file type: {file.content_type}")
+    def reject(reason: str, detail: str):
+        logger.warning("prediction rejected", extra={"event": "prediction_rejected", "user_id": db_user.id, "reason": reason})
+        raise HTTPException(status_code=400, detail=detail)
+
+    if not (file.content_type or "").startswith("image/"):
+        reject("bad_content_type", f"Invalid file type: {file.content_type}")
 
     image_bytes = await file.read()
     if not image_bytes:
-        raise HTTPException(status_code=400, detail="Empty file uploaded.")
+        reject("empty_file", "Empty file uploaded.")
 
     try:
         input_tensor = preprocess_image(image_bytes)
     except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Could not process image: {e}")
+        reject("unreadable_image", f"Could not process image: {e}")
 
     input_name = state.ort_session.get_inputs()[0].name
     t0 = time.time()
@@ -441,6 +551,25 @@ async def predict(
     )
     db.add(scan)
     db.commit()
+
+    crop, disease = split_class(pred_class)
+    logger.info("prediction", extra={
+        "event": "prediction",
+        "user_id": db_user.id,
+        "language": db_user.language,
+        "prediction": {
+            "class": pred_class,
+            "crop": crop,
+            "disease": "Healthy" if is_healthy else disease,
+            "confidence": confidence,
+            "is_healthy": is_healthy,
+            "severity": severity["level"],
+            "low_confidence": confidence < LOW_CONFIDENCE_THRESHOLD,
+            "has_treatment": treatment is not None,
+            "inference_ms": round(inference_ms, 2),
+            "model_sha": state.model_sha,
+        },
+    })
 
     return PredictionResponse(
         success=True,

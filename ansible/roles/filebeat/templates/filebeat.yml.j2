@@ -1,0 +1,18 @@
+filebeat.inputs:
+  # Only the KrishiAI app containers: <pod>_<namespace>_<container>-<id>.log
+  - type: filestream
+    id: krishiai-app-logs
+    paths:
+      - /var/log/containers/krishiai-*_{{ k8s_namespace }}_krishiai-*.log
+    prospector.scanner.symlinks: true
+    parsers:
+      - container: ~
+processors:
+  - add_fields:
+      target: k8s
+      fields:
+        cluster: {{ minikube_profile }}
+        namespace: {{ k8s_namespace }}
+output.logstash:
+  hosts: ["{{ logstash_host }}:5044"]
+logging.level: warning

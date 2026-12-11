@@ -21,3 +21,13 @@ PlantVillage/
 # ─── Large model checkpoint (regenerate via train.py) ───
 # NOTE: output/model.onnx + model.onnx.data ARE committed so the app runs.
 output/best_model.pth
+
+# ─── CI / test artefacts ──────────────────
+reports/
+model_report.json
+test_krishiai.db
+.pytest_cache/
+
+# ─── Ansible Vault password (kept in ~/.ansible and in Jenkins credentials) ───
+*.vault-pass
+.vault_pass*

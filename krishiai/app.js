@@ -1,5 +1,8 @@
 const API = {
-  BASE:     'http://127.0.0.1:8000',
+  // Same-origin: the frontend is served by the API itself, so this works on
+  // localhost, in Docker and behind the Kubernetes service alike.
+  BASE:     '',
+  VERSION:  '/version',
   REGISTER: '/register',
   LOGIN:    '/login',
   SET_LANG: '/language',
@@ -583,5 +586,23 @@ function resetAuthForms() {
   document.getElementById('lang-continue-btn').classList.remove('show');
 }
 
+/* ═══ BUILD BADGE ══════════════════════════════════ */
+/* Shows which build and which pod served the page: after a CI/CD deploy a
+   refresh shows the new build number, and repeated refreshes show the
+   Kubernetes service spreading traffic across replicas. */
+async function loadBuildBadge() {
+  const el = document.getElementById('build-badge');
+  if (!el) return;
+  try {
+    const r = await fetch(API.BASE + API.VERSION, { cache: 'no-store' });
+    if (!r.ok) return;
+    const v = await r.json();
+    const acc = v.model && v.model.accuracy ? ` · model ${(v.model.accuracy * 100).toFixed(1)}%` : '';
+    el.textContent = `build ${v.app_version} · pod ${v.pod}${acc}`;
+    el.classList.add('show');
+  } catch (_) { /* badge is cosmetic */ }
+}
+
 /* ═══ BOOT ═════════════════════════════════════════ */
 boot();
+loadBuildBadge();

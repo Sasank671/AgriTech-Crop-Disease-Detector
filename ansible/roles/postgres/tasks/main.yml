@@ -1,0 +1,5 @@
+- name: Postgres Service + StatefulSet
+  kubernetes.core.k8s:
+    template: postgres.yaml.j2
+    wait: true
+    wait_timeout: 240

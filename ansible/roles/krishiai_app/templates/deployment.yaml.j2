@@ -1,0 +1,70 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: krishiai
+  namespace: {{ k8s_namespace }}
+  labels: { app: krishiai }
+  annotations:
+    kubernetes.io/change-cause: "build {{ app_version }} ({{ image_repo }}:{{ image_tag }})"
+spec:
+{% if first_deploy | bool %}
+  replicas: {{ hpa_min_replicas }}     # only on first create; afterwards the HPA owns the count
+{% endif %}
+  revisionHistoryLimit: 5
+  minReadySeconds: 5
+  # Zero-downtime ("live patching"): bring one new pod up, wait until it is
+  # ready, then retire one old pod. Capacity never drops below the current count.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels: { app: krishiai }
+  template:
+    metadata:
+      labels:
+        app: krishiai
+        build: "{{ app_version }}"
+      annotations:
+        checksum/config: "{{ config_checksum }}"
+    spec:
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+      containers:
+        - name: krishiai
+          image: "{{ image_repo }}:{{ image_tag }}"
+          imagePullPolicy: {{ image_pull_policy }}
+          ports:
+            - { name: http, containerPort: 8000 }
+          env:
+            - { name: APP_VERSION, value: "{{ app_version }}" }
+            - name: POD_NAME
+              valueFrom: { fieldRef: { fieldPath: metadata.name } }
+            - name: DATABASE_URL
+              valueFrom: { secretKeyRef: { name: krishiai-secrets, key: DATABASE_URL } }
+            - name: SECRET_KEY
+              valueFrom: { secretKeyRef: { name: krishiai-secrets, key: SECRET_KEY } }
+          envFrom:
+            - configMapRef: { name: krishiai-config }
+          resources:
+            requests: { cpu: 200m, memory: 192Mi }
+            limits: { cpu: "1", memory: 512Mi }
+          readinessProbe:            # gate traffic: model loaded + DB reachable
+            httpGet: { path: /ready, port: http }
+            initialDelaySeconds: 3
+            periodSeconds: 5
+            failureThreshold: 3
+          livenessProbe:
+            httpGet: { path: /health, port: http }
+            initialDelaySeconds: 20
+            periodSeconds: 10
+            failureThreshold: 3
+          lifecycle:
+            preStop:                 # let the Service drop this pod before it stops
+              exec: { command: ["sleep", "5"] }
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: { drop: ["ALL"] }

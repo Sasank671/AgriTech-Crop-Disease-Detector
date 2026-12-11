@@ -1,0 +1,5 @@
+- name: Filebeat ConfigMap + DaemonSet (ships app pod logs to Logstash)
+  kubernetes.core.k8s:
+    template: filebeat.yaml.j2
+    wait: true
+    wait_timeout: 180

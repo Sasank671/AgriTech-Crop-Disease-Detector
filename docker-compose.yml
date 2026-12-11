@@ -1,0 +1,41 @@
+# Local full stack (app + Postgres) — handy for development and for showing the
+# containerised app without Kubernetes:
+#   docker compose up -d --build      → http://localhost:8001
+# The CI/CD pipeline deploys to Kubernetes instead (see ansible/).
+name: krishiai
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: krishiai
+      POSTGRES_USER: krishiai
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-krishiai-local}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U krishiai -d krishiai"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  app:
+    build:
+      context: .
+      target: runtime
+      args:
+        APP_VERSION: ${APP_VERSION:-local}
+    image: ${IMAGE:-sasank2305/krishiai}:${TAG:-latest}
+    environment:
+      DATABASE_URL: postgresql://krishiai:${POSTGRES_PASSWORD:-krishiai-local}@db:5432/krishiai
+      SECRET_KEY: ${JWT_SECRET:-local-dev-secret-change-me-0123456789abcdef}
+    ports:
+      - "8001:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  pgdata:

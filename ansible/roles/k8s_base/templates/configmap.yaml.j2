@@ -1,0 +1,9 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: krishiai-config
+  namespace: {{ k8s_namespace }}
+data:
+  LOG_FORMAT: json
+  LOG_LEVEL: INFO
+  LOW_CONFIDENCE_THRESHOLD: "0.60"

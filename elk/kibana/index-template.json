@@ -1,0 +1,33 @@
+{
+  "index_patterns": ["krishiai-logs-*"],
+  "priority": 200,
+  "template": {
+    "settings": { "number_of_shards": 1, "number_of_replicas": 0 },
+    "mappings": {
+      "dynamic_templates": [
+        { "app_strings_as_keywords": {
+            "path_match": "app.*",
+            "match_mapping_type": "string",
+            "mapping": { "type": "keyword", "ignore_above": 1024 } } }
+      ],
+      "properties": {
+        "@timestamp": { "type": "date" },
+        "message":    { "type": "text" },
+        "tags":       { "type": "keyword" },
+        "app": {
+          "properties": {
+            "error":   { "properties": { "stack": { "type": "text" } } },
+            "http":    { "properties": { "status": { "type": "integer" }, "duration_ms": { "type": "float" } } },
+            "prediction": { "properties": {
+              "confidence":   { "type": "float" },
+              "inference_ms": { "type": "float" },
+              "low_confidence": { "type": "boolean" },
+              "is_healthy":   { "type": "boolean" },
+              "has_treatment": { "type": "boolean" } } },
+            "user_id": { "type": "integer" }
+          }
+        }
+      }
+    }
+  }
+}

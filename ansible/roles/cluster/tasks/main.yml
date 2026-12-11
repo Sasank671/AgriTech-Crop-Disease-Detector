@@ -1,0 +1,17 @@
+- name: Check the minikube profile
+  ansible.builtin.command: minikube status -p {{ minikube_profile }} --format={{ '{{' }}.Host{{ '}}' }}
+  register: mk_status
+  changed_when: false
+  failed_when: false
+
+- name: Start minikube (docker driver, app NodePort published on localhost)
+  ansible.builtin.command: >
+    minikube start -p {{ minikube_profile }} --driver=docker
+    --memory={{ minikube_memory }} --cpus={{ minikube_cpus }}
+    --ports=127.0.0.1:{{ app_node_port }}:{{ app_node_port }}
+  when: mk_status.stdout | trim != 'Running'
+
+- name: Enable metrics-server (CPU metrics for the HPA)
+  ansible.builtin.command: minikube -p {{ minikube_profile }} addons enable metrics-server
+  register: ms
+  changed_when: "'already enabled' not in (ms.stdout + ms.stderr)"

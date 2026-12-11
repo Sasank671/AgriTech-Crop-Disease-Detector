@@ -1,0 +1,4 @@
+# Test dependencies (used by the Docker `test` stage and in CI)
+-r requirements.txt
+pytest==8.4.2
+httpx==0.28.1

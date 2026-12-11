@@ -1,0 +1,23 @@
+- name: Namespace
+  kubernetes.core.k8s:
+    definition:
+      apiVersion: v1
+      kind: Namespace
+      metadata:
+        name: "{{ k8s_namespace }}"
+        labels:
+          app.kubernetes.io/part-of: krishiai
+
+- name: Application ConfigMap
+  kubernetes.core.k8s:
+    template: configmap.yaml.j2
+
+- name: Secret built from Ansible Vault values
+  kubernetes.core.k8s:
+    template: secret.yaml.j2
+  no_log: true
+
+- name: Fingerprint config + secrets so pods restart when they change
+  ansible.builtin.set_fact:
+    config_checksum: "{{ (lookup('template', 'configmap.yaml.j2') ~ lookup('template', 'secret.yaml.j2')) | hash('sha256') }}"
+  no_log: true

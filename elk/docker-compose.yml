@@ -1,0 +1,65 @@
+# ELK stack for KrishiAI logs.
+#   Filebeat (DaemonSet in k8s) ──5044──▶ Logstash ──▶ Elasticsearch ◀── Kibana (:5601)
+# Started and configured by the Ansible `elk` role; can also be run by hand:
+#   docker compose -f elk/docker-compose.yml up -d
+# Heaps are kept small so ELK + minikube fit on an 8 GB laptop.
+name: krishiai-elk
+
+services:
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:${ELK_VERSION:-8.19.5}
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=false        # local demo cluster; see README for hardening
+      - ES_JAVA_OPTS=-Xms512m -Xmx512m
+      - cluster.routing.allocation.disk.threshold_enabled=false
+    mem_limit: 1100m
+    volumes:
+      - esdata:/usr/share/elasticsearch/data
+    ports:
+      - "127.0.0.1:9200:9200"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs 'localhost:9200/_cluster/health?wait_for_status=yellow&timeout=5s' >/dev/null"]
+      interval: 10s
+      timeout: 10s
+      retries: 30
+    restart: unless-stopped
+
+  logstash:
+    image: docker.elastic.co/logstash/logstash:${ELK_VERSION:-8.19.5}
+    environment:
+      - LS_JAVA_OPTS=-Xms256m -Xmx256m
+      - PIPELINE_WORKERS=1
+      - XPACK_MONITORING_ENABLED=false
+      - CONFIG_RELOAD_AUTOMATIC=true
+    mem_limit: 700m
+    volumes:
+      - ./logstash/pipeline:/usr/share/logstash/pipeline:ro
+    ports:
+      - "5044:5044"      # Beats input — Filebeat in minikube connects via host.minikube.internal
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+    restart: unless-stopped
+
+  kibana:
+    image: docker.elastic.co/kibana/kibana:${ELK_VERSION:-8.19.5}
+    environment:
+      - ELASTICSEARCH_HOSTS=http://elasticsearch:9200
+      - TELEMETRY_OPTIN=false
+      - NODE_OPTIONS=--max-old-space-size=800
+    mem_limit: 1100m
+    ports:
+      - "127.0.0.1:5601:5601"
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs localhost:5601/api/status | grep -q '\"level\":\"available\"'"]
+      interval: 10s
+      timeout: 10s
+      retries: 40
+    restart: unless-stopped
+
+volumes:
+  esdata:
