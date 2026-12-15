@@ -3,6 +3,16 @@
   when: load_local_image | bool
   changed_when: true
 
+# Download the new image from Docker Hub onto the node before the rollout starts, so a slow
+# download is not counted against rollout_timeout. A missing tag is not fatal here: the rollout
+# below then fails its health checks and is rolled back (the auto-rollback demo relies on that).
+- name: Pre-pull the new image from Docker Hub onto the node
+  ansible.builtin.command: minikube -p {{ minikube_profile }} image pull {{ image_repo }}:{{ image_tag }}
+  when: not (load_local_image | bool)
+  register: prepull
+  changed_when: prepull.rc == 0
+  failed_when: false
+
 - name: Look up the Deployment currently serving traffic
   kubernetes.core.k8s_info:
     kind: Deployment
