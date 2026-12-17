@@ -1,4 +1,4 @@
-# 🌿 KrishiAI — AgriTech Crop Disease Detector
+# 🌿 KrishiAI — AgriTech Crop Disease Detector(Viva)
 
 Upload a photo of a crop leaf → get the disease, a severity estimate, and a
 **TNAU-sourced** pesticide treatment recommendation, in **English or Hindi**.
